@@ -78,6 +78,35 @@ on_init_exit() {
   fix_perms || true
 }
 
+# FrankenPHP resuelve el symlink de current UNA vez, al arrancar, y se queda con
+# ese release: tras un swap sigue sirviendo el viejo y, cuando la poda lo borra,
+# responde "No input file specified" hasta reiniciar (php/frankenphp#2266;
+# resolve_root_symlink false no lo evita). Un reload --force de Caddy lo
+# vuelve a resolver sin cortar peticiones. El init corre en otro contenedor y no
+# puede hacerlo: app vigila current y se recarga a si mismo.
+# Imprime el release que debe recordar el bucle: el nuevo si la recarga fue bien,
+# el anterior si fallo (se reintenta en la siguiente vuelta).
+reload_if_current_changed() {
+  local last="$1" now
+  now="$(readlink -f "$CUR" 2>/dev/null)" || now=""
+  if [ -n "$now" ] && [ "$now" != "$last" ]; then
+    echo "==> current cambio a $(basename "$now"): recargando FrankenPHP" >&2
+    if frankenphp reload --force --address "$CADDY_ADMIN" \
+         --config /etc/frankenphp/Caddyfile --adapter caddyfile >&2; then
+      echo "$now"; return 0
+    fi
+  fi
+  echo "$last"
+}
+
+watch_current() {
+  local last
+  last="$(readlink -f "$CUR" 2>/dev/null)" || last=""
+  while sleep "${RELOAD_POLL:-3}"; do
+    last="$(reload_if_current_changed "$last")"
+  done
+}
+
 # Deja los N releases mas recientes (por nombre, 3 por defecto) y nunca borra el activo.
 prune_releases() {
   local keep="${1:-3}" n=0 d id cur_id
@@ -357,6 +386,10 @@ main() {
         esac
         export CADDY_MAX_SIZE
       fi
+      # Admin por socket unix (lo usa watch_current); CADDY_ADMIN=off desactiva la
+      # recarga automatica y entonces hay que reiniciar app tras cada despliegue.
+      export CADDY_ADMIN="${CADDY_ADMIN:-unix//tmp/caddy-admin.sock}"
+      if [ "$CADDY_ADMIN" != off ]; then watch_current & fi
       exec frankenphp run --config /etc/frankenphp/Caddyfile
       ;;
     schedule)

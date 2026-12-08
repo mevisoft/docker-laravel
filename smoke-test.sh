@@ -86,36 +86,59 @@ if docker compose --env-file "$ENVF" -p "$PROJECT" run --rm --no-deps -T app \
 fi
 
 C="docker compose --env-file $ENVF -p $PROJECT"
-REL1="$($C exec -T app readlink /app/current)"
-echo "==> release activo: $REL1"
 
-echo "==> segundo despliegue (rama update): /up debe responder 200 SIEMPRE durante el init"
-# Sin artisan down no puede haber ni un 503. Un bucle de curl cuenta las respuestas
-# distintas de 200 mientras el init construye el release nuevo.
-BAD=0; TOTAL=0
-( $C run --rm -T init init >/dev/null 2>&1; echo $? > "$ENVF.rc" ) &
-INIT_PID=$!
-while kill -0 "$INIT_PID" 2>/dev/null; do
-  code="$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:$PORT/up" || true)"
-  TOTAL=$((TOTAL + 1))
-  [ "$code" = 200 ] || { BAD=$((BAD + 1)); echo "   respuesta $code durante el despliegue" >&2; }
-  sleep 0.5
+# El servidor tiene que servir, con PHP, el release al que apunta current. Un
+# archivo estatico no vale: FrankenPHP seguia sirviendo el release viejo (y daba
+# "No input file specified" al podarlo) aunque Caddy ya viera current nuevo.
+# El script devuelve el nombre del release que lo ejecuta (__DIR__ ya va resuelto).
+serves_current_release() {
+  local want got i
+  want="$($C exec -T app sh -c 'basename "$(readlink -f /app/current)"')"
+  $C exec -T app sh -c "echo '<?php echo basename(dirname(__DIR__));' > /app/current/public/__rel.php"
+  for i in $(seq 1 20); do
+    got="$(curl -s "http://localhost:$PORT/__rel.php" || true)"
+    [ "$got" = "$want" ] && return 0
+    sleep 1
+  done
+  echo "FAIL: PHP sirve '$got' pero current es '$want'" >&2
+  return 1
+}
+
+serves_current_release || exit 1
+echo "==> release activo: $($C exec -T app readlink /app/current)"
+
+# 5 despliegues: a partir del 4.o la poda borra el primer release, que es el
+# que FrankenPHP tenia fijado. /up debe dar 200 SIEMPRE, tambien durante el
+# reload posterior al swap (10 s extra tras terminar el init).
+for n in 2 3 4 5; do
+  echo "==> despliegue $n: /up debe responder 200 SIEMPRE"
+  PREV="$($C exec -T app readlink /app/current)"
+  EXTRA=""; [ "$n" -gt 2 ] && EXTRA="-e BUILD_ASSETS=false"
+  BAD=0; TOTAL=0
+  ( $C run --rm -T $EXTRA init init >/dev/null 2>&1; echo $? > "$ENVF.rc" ) &
+  INIT_PID=$!
+  while kill -0 "$INIT_PID" 2>/dev/null; do
+    code="$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:$PORT/up" || true)"
+    TOTAL=$((TOTAL + 1)); [ "$code" = 200 ] || { BAD=$((BAD + 1)); echo "   respuesta $code" >&2; }
+    sleep 0.5
+  done
+  wait "$INIT_PID" || true
+  [ "$(cat "$ENVF.rc" 2>/dev/null)" = 0 ] || { echo "FAIL: el despliegue $n fallo" >&2; rm -f "$ENVF.rc"; exit 1; }
+  rm -f "$ENVF.rc"
+  for i in $(seq 1 20); do
+    code="$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:$PORT/up" || true)"
+    TOTAL=$((TOTAL + 1)); [ "$code" = 200 ] || { BAD=$((BAD + 1)); echo "   respuesta $code" >&2; }
+    sleep 0.5
+  done
+  [ "$BAD" = 0 ] || { echo "FAIL: $BAD de $TOTAL peticiones a /up no dieron 200 (despliegue $n)" >&2; exit 1; }
+  NOW="$($C exec -T app readlink /app/current)"
+  [ "$PREV" != "$NOW" ] || { echo "FAIL: current no cambio en el despliegue $n" >&2; exit 1; }
+  serves_current_release || exit 1
+  echo "==> $TOTAL peticiones, todas 200; sirve $NOW ($($C exec -T app ls /app/releases | wc -l | tr -d ' ') releases)"
 done
-wait "$INIT_PID" || true
-[ "$(cat "$ENVF.rc" 2>/dev/null)" = 0 ] || { echo "FAIL: el segundo init fallo" >&2; rm -f "$ENVF.rc"; exit 1; }
-rm -f "$ENVF.rc"
-[ "$BAD" = 0 ] || { echo "FAIL: $BAD de $TOTAL peticiones a /up no dieron 200 durante el despliegue" >&2; exit 1; }
-echo "==> $TOTAL peticiones durante el despliegue, todas 200"
 
-REL2="$($C exec -T app readlink /app/current)"
-[ "$REL1" != "$REL2" ] || { echo "FAIL: current no cambio tras el redeploy ($REL1)" >&2; exit 1; }
-
-echo "==> el servidor sirve el release NUEVO (no el anterior)"
-# Un fichero solo existe en el release nuevo: si el servidor siguiera en el viejo
-# (p. ej. FrankenPHP resolviendo el symlink al arrancar), daria 404 aunque /up sea 200.
-$C exec -T app sh -c "echo ok > /app/current/public/__release_check.txt"
-[ "$(curl -s "http://localhost:$PORT/__release_check.txt")" = "ok" ] \
-  || { echo "FAIL: el servidor no sirve /app/current tras el swap" >&2; exit 1; }
-$C exec -T app rm -f /app/current/public/__release_check.txt
+echo "==> la poda dejo 3 releases y el servidor sigue sirviendo"
+[ "$($C exec -T app ls /app/releases | wc -l | tr -d ' ')" = 3 ] || { echo "FAIL: la poda no dejo 3 releases" >&2; exit 1; }
+curl -fsS "http://localhost:$PORT/up" >/dev/null || { echo "FAIL: /up tras la poda" >&2; exit 1; }
 
 echo "OK: smoke test superado ($VARIANT)"

@@ -332,6 +332,25 @@ assert_eq "hash del SUMS que no coincide aborta" "1" "$?"
 run_tools "$WORK/b8"
 assert_eq "sin EXTRA_TOOLS no crea el directorio" "1" "$([ -d "$WORK/b8" ] && echo 0 || echo 1)"
 
+echo "recarga de FrankenPHP cuando current cambia (php/frankenphp#2266):"
+RL="$(mktemp -d)"
+mkdir -p "$RL/releases/A" "$RL/releases/B"
+ln -s releases/A "$RL/current"
+RA="$(readlink -f "$RL/current")"; RB="$(readlink -f "$RL/releases/B")"
+: > "$STUB_LOG"
+( CUR="$RL/current"; CADDY_ADMIN="unix//tmp/x.sock"; PATH="$PWD/tests/stubs:$PATH"
+  reload_if_current_changed "$RA" 2>/dev/null > "$RL/r1"
+  ln -sfn releases/B "$CUR"
+  reload_if_current_changed "$RA" 2>/dev/null > "$RL/r2" )
+assert_eq "sin cambio de current no recarga" "$RA" "$(cat "$RL/r1")"
+assert_eq "recarga una sola vez, con --force y el socket admin" "1" \
+  "$(grep -c -- "^frankenphp reload --force --address unix//tmp/x.sock --config /etc/frankenphp/Caddyfile --adapter caddyfile" "$STUB_LOG")"
+assert_eq "tras recargar recuerda el release nuevo" "$RB" "$(cat "$RL/r2")"
+FAILR="$(mktemp -d)"; printf '#!/usr/bin/env bash\nexit 1\n' > "$FAILR/frankenphp"; chmod +x "$FAILR/frankenphp"
+( CUR="$RL/current"; CADDY_ADMIN="unix//tmp/x.sock"; PATH="$FAILR:$PATH"
+  reload_if_current_changed "$RA" 2>/dev/null > "$RL/r3" )
+assert_eq "si la recarga falla conserva el release anterior (reintenta luego)" "$RA" "$(cat "$RL/r3")"
+
 echo "dispatch de roles:"
 : > "$STUB_LOG"
 env PATH="$PWD/tests/stubs:$PATH" APP_DIR="$WORK/app" \

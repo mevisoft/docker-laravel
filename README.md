@@ -52,8 +52,19 @@ docker compose up -d --no-deps app      # solo si cambió la imagen o variables 
   ```
 - **Un cambio de imagen** (nueva versión de PHP, extensiones, Caddyfile) sí obliga
   a recrear `app`: son unos segundos de corte. El código no.
-- PHP cachea rutas resueltas (`realpath_cache_ttl`, 120 s): tras el swap puede
-  servirse el release anterior unos instantes. No hay caída porque sigue intacto.
+- **FrankenPHP no ve el cambio de `current` por sí solo:** resuelve el symlink una
+  vez al arrancar y sigue sirviendo el release viejo (`No input file specified`
+  cuando la poda lo borra; [php/frankenphp#2266](https://github.com/php/frankenphp/issues/2266),
+  y `resolve_root_symlink false` no lo evita). Por eso el servicio `app` vigila
+  `current` y, al cambiar, ejecuta `frankenphp reload --force` sobre un socket
+  admin interno (`/tmp/caddy-admin.sock`): recarga sin cortar peticiones, unos
+  3 s después del swap. `CADDY_ADMIN=off` lo desactiva (y entonces hay que
+  reiniciar `app` tras cada despliegue). Si ves ese error, `docker compose restart app`
+  lo arregla al momento.
+- Apache lee `current` en cada petición; `realpath_cache_ttl=2` y
+  `opcache.revalidate_path=1` hacen que PHP vea el cambio en segundos (con el
+  valor por defecto, 120 s, seguía sirviendo el release anterior). Ajustable con
+  `PHP_REALPATH_CACHE_TTL`.
 - Cada release tiene rutas nuevas, así que OPcache crece con cada despliegue:
   sube `PHP_OPCACHE_MEMORY`/`PHP_OPCACHE_MAX_FILES` o reinicia `app` de vez en cuando.
 - Disco: hasta 4 copias de `vendor`, `node_modules` y `.git`.

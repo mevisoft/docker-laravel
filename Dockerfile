@@ -78,6 +78,9 @@ ARG NODE_MAJOR
 # php.ini de produccion en ambas bases: la de FrankenPHP no activa ninguno.
 RUN mv "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini"
 
+# realpath_cache_ttl bajo y opcache.revalidate_path: con releases, /app/current
+# cambia de destino en cada despliegue y PHP debe verlo en segundos (con el 120 s
+# por defecto Apache sigue sirviendo el release anterior dos minutos).
 # Limites de PHP configurables por .env (sintaxis ${VAR:-defecto} del php.ini,
 # PHP >= 8.3). Valen igual para web, queue y artisan, en ambas variantes.
 RUN printf '%s\n' \
@@ -92,6 +95,8 @@ RUN printf '%s\n' \
   'opcache.memory_consumption = ${PHP_OPCACHE_MEMORY:-128}' \
   'opcache.max_accelerated_files = ${PHP_OPCACHE_MAX_FILES:-20000}' \
   'opcache.interned_strings_buffer = ${PHP_OPCACHE_INTERNED:-16}' \
+  'realpath_cache_ttl = ${PHP_REALPATH_CACHE_TTL:-2}' \
+  'opcache.revalidate_path = 1' \
   > "$PHP_INI_DIR/conf.d/zz-app.ini"
 
 RUN apt-get update \

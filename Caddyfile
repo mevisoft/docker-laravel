@@ -1,9 +1,11 @@
 {
-	admin {$CADDY_ADMIN:off}
+	# Socket unix y no TCP: solo el propio contenedor lo alcanza. Lo usa el
+	# entrypoint para recargar FrankenPHP tras cada swap de /app/current.
+	admin {$CADDY_ADMIN:unix//tmp/caddy-admin.sock}
 	auto_https off
 	# Sin esto Caddy intenta escribir /config/caddy/autosave.json y falla con
 	# permission denied: el contenedor corre como app (uid 1000). Ese autoguardado
-	# solo sirve para recuperar config aplicada por la API admin, que esta off.
+	# solo sirve para recuperar config aplicada por la API admin (sin persistir).
 	persist_config off
 	{$CADDY_GLOBAL_OPTIONS}
 
@@ -34,11 +36,11 @@
 		max_size {$CADDY_MAX_SIZE:16MiB}
 	}
 
-	# current es un symlink que el init cambia en cada despliegue. Por defecto
-	# FrankenPHP resuelve el symlink del root una sola vez al arrancar y seguiria
-	# sirviendo el release viejo (y 404/500 cuando se pode).
+	# current es un symlink que cambia en cada despliegue. FrankenPHP resuelve el
+	# symlink del root una sola vez y no lo vuelve a mirar (php/frankenphp#2266);
+	# resolve_root_symlink false NO lo evita, se comprobo. Por eso el entrypoint
+	# recarga el servidor (reload --force, sin cortes) cuando current cambia.
 	php_server {
 		try_files {path} index.php
-		resolve_root_symlink false
 	}
 }
