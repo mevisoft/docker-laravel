@@ -80,13 +80,42 @@ esac
 
 echo "==> verificando que el PAT no quedo en el volumen (.git persiste, el token no)"
 if docker compose --env-file "$ENVF" -p "$PROJECT" run --rm --no-deps -T app \
-     grep -rq x-access-token /app/.git; then
-  echo "FAIL: hay un token en /app/.git" >&2
+     sh -c 'grep -rq x-access-token /app/releases/*/.git'; then
+  echo "FAIL: hay un token en /app/releases/*/.git" >&2
   exit 1
 fi
 
-echo "==> segundo despliegue (rama update) y /up otra vez"
-docker compose --env-file "$ENVF" -p "$PROJECT" run --rm -T init init >/dev/null
-curl -fsS "http://localhost:$PORT/up" >/dev/null || { echo "FAIL: /up tras redeploy" >&2; exit 1; }
+C="docker compose --env-file $ENVF -p $PROJECT"
+REL1="$($C exec -T app readlink /app/current)"
+echo "==> release activo: $REL1"
+
+echo "==> segundo despliegue (rama update): /up debe responder 200 SIEMPRE durante el init"
+# Sin artisan down no puede haber ni un 503. Un bucle de curl cuenta las respuestas
+# distintas de 200 mientras el init construye el release nuevo.
+BAD=0; TOTAL=0
+( $C run --rm -T init init >/dev/null 2>&1; echo $? > "$ENVF.rc" ) &
+INIT_PID=$!
+while kill -0 "$INIT_PID" 2>/dev/null; do
+  code="$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:$PORT/up" || true)"
+  TOTAL=$((TOTAL + 1))
+  [ "$code" = 200 ] || { BAD=$((BAD + 1)); echo "   respuesta $code durante el despliegue" >&2; }
+  sleep 0.5
+done
+wait "$INIT_PID" || true
+[ "$(cat "$ENVF.rc" 2>/dev/null)" = 0 ] || { echo "FAIL: el segundo init fallo" >&2; rm -f "$ENVF.rc"; exit 1; }
+rm -f "$ENVF.rc"
+[ "$BAD" = 0 ] || { echo "FAIL: $BAD de $TOTAL peticiones a /up no dieron 200 durante el despliegue" >&2; exit 1; }
+echo "==> $TOTAL peticiones durante el despliegue, todas 200"
+
+REL2="$($C exec -T app readlink /app/current)"
+[ "$REL1" != "$REL2" ] || { echo "FAIL: current no cambio tras el redeploy ($REL1)" >&2; exit 1; }
+
+echo "==> el servidor sirve el release NUEVO (no el anterior)"
+# Un fichero solo existe en el release nuevo: si el servidor siguiera en el viejo
+# (p. ej. FrankenPHP resolviendo el symlink al arrancar), daria 404 aunque /up sea 200.
+$C exec -T app sh -c "echo ok > /app/current/public/__release_check.txt"
+[ "$(curl -s "http://localhost:$PORT/__release_check.txt")" = "ok" ] \
+  || { echo "FAIL: el servidor no sirve /app/current tras el swap" >&2; exit 1; }
+$C exec -T app rm -f /app/current/public/__release_check.txt
 
 echo "OK: smoke test superado ($VARIANT)"

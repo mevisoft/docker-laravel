@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 echo "git $*" >> "$STUB_LOG"
-# como el git real: un fetch deja la URL (con el PAT) en .git/FETCH_HEAD
+# como el git real: un fetch deja la URL (con el PAT) en .git/FETCH_HEAD del
+# directorio de -C (el release en construccion)
 if [[ "$*" == *fetch* ]]; then
-  mkdir -p "$APP_DIR/.git"
-  echo "branch 'main' of https://x-access-token:ghp_xxx@github.com/acme/shop" > "$APP_DIR/.git/FETCH_HEAD"
+  mkdir -p "$2/.git"
+  echo "branch 'main' of https://x-access-token:ghp_xxx@github.com/acme/shop" > "$2/.git/FETCH_HEAD"
   exit 1
 fi
 exit 0

@@ -15,7 +15,7 @@
 {$CADDY_EXTRA_CONFIG}
 
 {$SERVER_NAME::3000} {
-	root * {$SERVER_ROOT:/app/public}
+	root * {$SERVER_ROOT:/app/current/public}
 	encode zstd br gzip
 
 	# Access log a stdout (Apache ya lo hace): paridad entre variantes.
@@ -34,7 +34,11 @@
 		max_size {$CADDY_MAX_SIZE:16MiB}
 	}
 
+	# current es un symlink que el init cambia en cada despliegue. Por defecto
+	# FrankenPHP resuelve el symlink del root una sola vez al arrancar y seguiria
+	# sirviendo el release viejo (y 404/500 cuando se pode).
 	php_server {
 		try_files {path} index.php
+		resolve_root_symlink false
 	}
 }

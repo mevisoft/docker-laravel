@@ -42,7 +42,7 @@ RUN install-php-extensions \
     exif \
     ldap \
     imagick
-# Puerto 3000 y front controller en /app/public, igual que el Caddyfile. Corre
+# Puerto 3000 y front controller en /app/current/public, igual que el Caddyfile. Corre
 # como app (uid 1000): Apache necesita poder escribir pid, locks y logs.
 RUN a2enmod rewrite headers remoteip \
  && sed -ri 's/Listen 80/Listen 3000/' /etc/apache2/ports.conf \
@@ -68,7 +68,7 @@ RUN printf '%s\n' \
  && a2enconf zz-hardening
 ENV WEB_SERVER=apache \
     APACHE_MAX_REQUEST_WORKERS=25 \
-    SERVER_ROOT=/app/public \
+    SERVER_ROOT=/app/current/public \
     APACHE_RUN_USER=app APACHE_RUN_GROUP=app \
     APACHE_PID_FILE=/tmp/apache2.pid
 
@@ -120,7 +120,7 @@ COPY --from=mwader/static-ffmpeg:7.0.2@sha256:d9b22f65c2049d73bf8ae556bb4c5c7d45
 RUN echo '--js-runtimes node' > /etc/yt-dlp.conf
 
 RUN useradd -u 1000 -m -s /bin/bash app \
- && mkdir -p /app/storage /app/bootstrap/cache /data \
+ && mkdir -p /app/storage /app/releases /data \
  && chown -R app:app /app /data \
  && if [ "$WEB_SERVER" = apache ]; then chown -R app:app /var/run/apache2 /var/lock/apache2 /var/log/apache2; fi
 

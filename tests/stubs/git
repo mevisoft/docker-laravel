@@ -1,3 +1,8 @@
 #!/usr/bin/env bash
 echo "git $*" >> "$STUB_LOG"
+# Como un reset --hard real: deja el contenido del repo en el directorio de -C.
+# STUB_REPO (opcional) hace de repositorio remoto.
+if [ "${1:-}" = "-C" ] && [[ "$*" == *" reset "* ]] && [ -d "${STUB_REPO:-}" ]; then
+  cp -R "$STUB_REPO/." "$2/"
+fi
 exit 0

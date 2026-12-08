@@ -56,7 +56,7 @@ services:
     <<: [*app, *needs-init, *runtime]
     command: schedule
     healthcheck:
-      test: ["CMD", "pgrep", "-f", "schedule:work"]
+      test: ["CMD", "pgrep", "-f", "entrypoint.sh schedule"]
       interval: 60s
       timeout: 5s
       retries: 3

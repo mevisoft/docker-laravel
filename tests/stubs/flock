@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# flock no existe en macOS; el bloqueo real se prueba en el smoke test.
+exit 0

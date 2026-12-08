@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Corta el bucle de schedule tras la primera vuelta.
+exit 1

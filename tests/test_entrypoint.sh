@@ -47,11 +47,13 @@ assert_eq "con ambas pasa" "0" "$?"
 echo "init (produccion, fresh):"
 WORK="$(mktemp -d)"
 export STUB_LOG="$WORK/log"
+# HOME aislado: el init escribe ~/.npmrc y ~/.yarnrc.yml (y ahora los sobrescribe).
+export HOME="$WORK/home"; mkdir -p "$HOME"
 : > "$STUB_LOG"
-mkdir -p "$WORK/app"
-echo '{}' > "$WORK/app/package-lock.json"
-touch "$WORK/app/.env"
-env PATH="$PWD/tests/stubs:$PATH" \
+# El stub de git deja el contenido de STUB_REPO en el release, como un reset real.
+mkdir -p "$WORK/repo"
+echo '{}' > "$WORK/repo/package-lock.json"
+env PATH="$PWD/tests/stubs:$PATH" STUB_REPO="$WORK/repo" \
     APP_DIR="$WORK/app" DATA_DIR="$WORK/data" \
     GIT_REPO=acme/shop GIT_BRANCH=main GITHUB_PAT=ghp_xxx \
     APP_KEY=base64:x APP_ENV=production \
@@ -65,11 +67,13 @@ grep -q -- "fetch --depth 1 .* main" <<< "$LOG"
 assert_eq "clona la rama configurada" "0" "$?"
 grep -q "x-access-token:ghp_xxx" <<< "$LOG"
 assert_eq "el clone usa el PAT" "0" "$?"
-grep -q -- "clean -q -fdx -e /.env -e /storage" <<< "$LOG"
-assert_eq "fresh limpia tambien lo ignorado, sin tocar .env ni storage" "0" "$?"
+grep -q -- "clean -q -fd -e /storage -e /.assets-hash" <<< "$LOG"
+assert_eq "limpia lo eliminado del repo sin tocar storage ni la marca de assets" "0" "$?"
+grep -q -- "-fdx" <<< "$LOG"
+assert_eq "ya no hace falta clean -fdx: fresh parte de un release vacio" "1" "$?"
 grep -q -- "reset -q --hard FETCH_HEAD" <<< "$LOG"
 assert_eq "sincroniza con reset --hard, no con pull" "0" "$?"
-grep -q -- "config --global --add safe.directory $WORK/app" <<< "$LOG"
+grep -qF -- "config --global safe.directory *" <<< "$LOG"
 assert_eq "git acepta el .git que pertenece a app" "0" "$?"
 grep -q "rsync" <<< "$LOG"
 assert_eq "ya no se usa rsync" "1" "$?"
@@ -89,10 +93,22 @@ assert_eq "crea el archivo sqlite" "0" \
   "$([ -f "$WORK/data/database.sqlite" ] && echo 0 || echo 1)"
 assert_eq "el PAT no queda en app" "" \
   "$(grep -rl ghp_xxx "$WORK/app" 2>/dev/null)"
-grep "^chown" <<< "$LOG" | grep -q -- "$WORK/app/.env"
-assert_eq "chown no toca el .env montado" "1" "$?"
-grep "^chown" <<< "$LOG" | grep -q -- "$WORK/app/package-lock.json"
-assert_eq "chown si toca otros archivos de app" "0" "$?"
+LINK="$(readlink "$WORK/app/current")"
+case "$LINK" in releases/*) R=0 ;; *) R=1 ;; esac
+assert_eq "current apunta a un release" "0" "$R"
+assert_eq "el release activo existe y trae el codigo" "0" \
+  "$([ -f "$WORK/app/$LINK/package-lock.json" ] && echo 0 || echo 1)"
+assert_eq "storage del release es un symlink al volumen compartido" "$WORK/app/storage" \
+  "$(readlink "$WORK/app/current/storage")"
+grep "^chown" <<< "$LOG" | grep -q -- "-R app:app $WORK/app/$LINK"
+assert_eq "chown devuelve el release nuevo al usuario app" "0" "$?"
+grep -q "artisan down" <<< "$LOG"
+assert_eq "no pone la app en mantenimiento" "1" "$?"
+grep -q "storage:link --force" <<< "$LOG"
+assert_eq "storage:link --force (el enlace copiado se rompe al podar)" "0" "$?"
+L_OPT="$(grep -n "artisan optimize" "$STUB_LOG" | head -1 | cut -d: -f1)"
+L_MIG="$(grep -n "migrate --force" "$STUB_LOG" | head -1 | cut -d: -f1)"
+assert_eq "optimize corre antes que migrate" "0" "$([ "$L_OPT" -lt "$L_MIG" ] && echo 0 || echo 1)"
 echo "init (sin GITHUB_PAT definida, repo publico):"
 : > "$STUB_LOG"
 env PATH="$PWD/tests/stubs:$PATH" \
@@ -106,7 +122,6 @@ assert_eq "sin PAT no escribe credencial vacia en el auth.json" "1" "$?"
 
 echo "init (sin package-lock.json):"
 : > "$STUB_LOG"
-mkdir -p "$WORK/app-nolock"
 env PATH="$PWD/tests/stubs:$PATH" \
     APP_DIR="$WORK/app-nolock" DATA_DIR="$WORK/data-nolock" \
     GIT_REPO=acme/shop APP_KEY=base64:x APP_ENV=production \
@@ -154,8 +169,8 @@ for caso in "pnpm-lock.yaml|pnpm install --frozen-lockfile|pnpm run build" \
   lock="${caso%%|*}"; resto="${caso#*|}"; inst="${resto%%|*}"; build="${resto##*|}"
   dir="$WORK/pm-${lock%%.*}"
   : > "$STUB_LOG"
-  mkdir -p "$dir" && touch "$dir/$lock"
-  env PATH="$PWD/tests/stubs:$PATH" \
+  mkdir -p "$dir-repo" && touch "$dir-repo/$lock"
+  env PATH="$PWD/tests/stubs:$PATH" STUB_REPO="$dir-repo" \
       APP_DIR="$dir" DATA_DIR="$WORK/pm-data" \
       GIT_REPO=acme/shop APP_KEY=base64:x APP_ENV=production \
       BUILD_ASSETS=true RUN_MIGRATIONS=false \
@@ -167,8 +182,8 @@ for caso in "pnpm-lock.yaml|pnpm install --frozen-lockfile|pnpm run build" \
   assert_eq "con $lock compila con: $build" "0" "$?"
 done
 : > "$STUB_LOG"
-mkdir -p "$WORK/pm-berry" && touch "$WORK/pm-berry/yarn.lock" "$WORK/pm-berry/.yarnrc.yml"
-env PATH="$PWD/tests/stubs:$PATH" \
+mkdir -p "$WORK/pm-berry-repo" && touch "$WORK/pm-berry-repo/yarn.lock" "$WORK/pm-berry-repo/.yarnrc.yml"
+env PATH="$PWD/tests/stubs:$PATH" STUB_REPO="$WORK/pm-berry-repo" \
     APP_DIR="$WORK/pm-berry" DATA_DIR="$WORK/pm-data" \
     GIT_REPO=acme/shop APP_KEY=base64:x APP_ENV=production \
     BUILD_ASSETS=true RUN_MIGRATIONS=false \
@@ -184,14 +199,14 @@ env PATH="$PWD/tests/stubs:$PATH" \
     REDEPLOY_STRATEGY=update BUILD_ASSETS=false RUN_MIGRATIONS=false \
     ./entrypoint.sh init >/dev/null 2>&1
 LOG="$(cat "$STUB_LOG")"
-grep -q -- "clean -q -fd -e /.env -e /storage" <<< "$LOG"
+grep -q -- "clean -q -fd -e /storage -e /.assets-hash" <<< "$LOG"
 assert_eq "update borra lo eliminado pero conserva lo ignorado (vendor)" "0" "$?"
 grep -q "npm run build" <<< "$LOG"
 assert_eq "no compila si BUILD_ASSETS=false" "1" "$?"
 grep -q "artisan optimize" <<< "$LOG"
 assert_eq "local no cachea" "1" "$?"
 
-echo "init (BUILD_ASSETS=auto, marca de build):"
+echo "init (BUILD_ASSETS=auto, marca de build por release):"
 AUTO="$(mktemp -d)"
 run_auto() {
   : > "$STUB_LOG"
@@ -199,48 +214,73 @@ run_auto() {
       GIT_REPO=acme/shop APP_KEY=base64:x APP_ENV=local BUILD_ASSETS=auto \
       ./entrypoint.sh init >/dev/null 2>&1
 }
-# el stub de git no crea /tmp/repo, asi que la huella de las fuentes es la del vacio
-mkdir -p "$AUTO/app/storage"
-echo "4294967295 0" > "$AUTO/app/storage/.assets-hash"
+# el stub de git no crea repo, asi que la huella de las fuentes es la del vacio.
+# Release activo sembrado a mano: la marca vive en su propio release.
+mkdir -p "$AUTO/app/releases/00000000000000-seed"
+echo "4294967295 0" > "$AUTO/app/releases/00000000000000-seed/.assets-hash"
+ln -s releases/00000000000000-seed "$AUTO/app/current"
 run_auto
 grep -q "npm install" "$STUB_LOG"
-assert_eq "auto salta el build si la marca coincide" "1" "$?"
-rm -f "$AUTO/app/storage/.assets-hash"
+assert_eq "auto salta el build si la marca del release activo coincide" "1" "$?"
+assert_eq "el release nuevo hereda la marca" "4294967295 0" "$(cat "$AUTO/app/current/.assets-hash")"
+rm -f "$AUTO/app/current/.assets-hash"
 run_auto
 grep -q "npm install" "$STUB_LOG"
-assert_eq "auto compila si no hay marca (p.ej. tras fresh)" "0" "$?"
-assert_eq "tras compilar guarda la marca" "4294967295 0" "$(cat "$AUTO/app/storage/.assets-hash")"
-echo "otra huella" > "$AUTO/app/storage/.assets-hash"
+assert_eq "auto compila si no hay marca" "0" "$?"
+assert_eq "tras compilar guarda la marca en el release nuevo" "4294967295 0" "$(cat "$AUTO/app/current/.assets-hash")"
+echo "otra huella" > "$AUTO/app/current/.assets-hash"
 run_auto
 grep -q "npm install" "$STUB_LOG"
 assert_eq "auto compila si la marca no coincide" "0" "$?"
+echo "4294967295 0" > "$AUTO/app/current/.assets-hash"
+: > "$STUB_LOG"
+env PATH="$PWD/tests/stubs:$PATH" APP_DIR="$AUTO/app" DATA_DIR="$AUTO/data" \
+    GIT_REPO=acme/shop APP_KEY=base64:x APP_ENV=local BUILD_ASSETS=auto REDEPLOY_STRATEGY=fresh \
+    ./entrypoint.sh init >/dev/null 2>&1
+grep -q "npm install" "$STUB_LOG"
+assert_eq "fresh fuerza la recompilacion aunque la marca coincida" "0" "$?"
 
-echo "init (falla a medias, aun asi devuelve los ficheros al usuario app):"
+echo "init (falla a medias: el release se descarta y current no cambia):"
 FAILC="$(mktemp -d)"
 printf '#!/usr/bin/env bash\nexit 1\n' > "$FAILC/composer"; chmod +x "$FAILC/composer"
-mkdir -p "$FAILC/app"; touch "$FAILC/app/x"
+mkdir -p "$FAILC/app/releases/00000000000000-old"
+touch "$FAILC/app/releases/00000000000000-old/artisan"
+ln -s releases/00000000000000-old "$FAILC/app/current"
 : > "$STUB_LOG"
 env PATH="$FAILC:$PWD/tests/stubs:$PATH" APP_DIR="$FAILC/app" DATA_DIR="$FAILC/data" \
     GIT_REPO=acme/shop APP_KEY=base64:x APP_ENV=local BUILD_ASSETS=false \
     ./entrypoint.sh init >/dev/null 2>&1
 assert_eq "init falla si composer falla" "1" "$?"
-grep "^chown" "$STUB_LOG" | grep -q -- "$FAILC/app/x"
+assert_eq "current sigue apuntando al release anterior" "releases/00000000000000-old" \
+  "$(readlink "$FAILC/app/current")"
+assert_eq "el release a medias se borra" "1" "$(ls "$FAILC/app/releases" | wc -l | tr -d ' ')"
+grep "^chown" "$STUB_LOG" | grep -q -- "$FAILC/data"
 assert_eq "chown corre aunque el init falle" "0" "$?"
+grep -q "artisan down\|artisan up" "$STUB_LOG"
+assert_eq "no toca el modo mantenimiento" "1" "$?"
 
-echo "init (falla tras el down, la app vuelve a levantarse):"
-touch "$FAILC/app/artisan"
-: > "$STUB_LOG"
-env PATH="$FAILC:$PWD/tests/stubs:$PATH" APP_DIR="$FAILC/app" DATA_DIR="$FAILC/data" \
+echo "init (restos de un init matado):"
+LEFT="$(mktemp -d)"
+mkdir -p "$LEFT/app/releases/20200101000000-old" "$LEFT/app/releases/99999999999999-leftover"
+ln -s releases/20200101000000-old "$LEFT/app/current"
+env PATH="$PWD/tests/stubs:$PATH" APP_DIR="$LEFT/app" DATA_DIR="$LEFT/data" \
     GIT_REPO=acme/shop APP_KEY=base64:x APP_ENV=local BUILD_ASSETS=false \
     ./entrypoint.sh init >/dev/null 2>&1
-grep -q "^php artisan up" "$STUB_LOG"
-assert_eq "artisan up corre tras un init fallido" "0" "$?"
-: > "$STUB_LOG"
-env PATH="$FAILC:$PWD/tests/stubs:$PATH" APP_DIR="$FAILC/app" DATA_DIR="$FAILC/data" \
-    GIT_REPO=acme/shop APP_KEY=base64:x APP_ENV=local BUILD_ASSETS=false KEEP_DOWN_ON_FAIL=true \
-    ./entrypoint.sh init >/dev/null 2>&1
-grep -q "^php artisan up" "$STUB_LOG"
-assert_eq "KEEP_DOWN_ON_FAIL=true no la levanta" "1" "$?"
+assert_eq "borra releases mas nuevos que current (restos)" "1" \
+  "$([ -d "$LEFT/app/releases/99999999999999-leftover" ] && echo 0 || echo 1)"
+assert_eq "conserva el release activo anterior" "0" \
+  "$([ -d "$LEFT/app/releases/20200101000000-old" ] && echo 0 || echo 1)"
+
+echo "init (poda: conserva los 3 ultimos):"
+PRUNE="$(mktemp -d)"
+for i in 1 2 3 4 5; do
+  env PATH="$PWD/tests/stubs:$PATH" APP_DIR="$PRUNE/app" DATA_DIR="$PRUNE/data" \
+      GIT_REPO=acme/shop APP_KEY=base64:x APP_ENV=local BUILD_ASSETS=false \
+      ./entrypoint.sh init >/dev/null 2>&1
+done
+assert_eq "tras 5 despliegues quedan 3 releases" "3" "$(ls "$PRUNE/app/releases" | wc -l | tr -d ' ')"
+assert_eq "el activo sobrevive a la poda" "0" \
+  "$([ -d "$PRUNE/app/$(readlink "$PRUNE/app/current")" ] && echo 0 || echo 1)"
 
 echo "init (git fetch falla, no debe dejar el PAT en el volumen):"
 : > "$STUB_LOG"
@@ -310,14 +350,19 @@ env PATH="$PWD/tests/stubs:$PATH" APP_DIR="$WORK/app" SERVER_NAME=":9999" \
 grep -qx "SERVER_NAME=:9999" "$STUB_LOG"
 assert_eq "un SERVER_NAME del .env manda sobre el default" "0" "$?"
 
-for role in schedule queue; do
+# current existe desde el primer init (APP_DIR=$WORK/app). El stub de sleep corta
+# el bucle de schedule tras la primera vuelta.
+for caso in "schedule|php artisan schedule:run" "queue|php artisan queue:work --tries=3"; do
+  role="${caso%%|*}"; esperado="${caso#*|}"
   : > "$STUB_LOG"
   env PATH="$PWD/tests/stubs:$PATH" APP_DIR="$WORK/app" \
       QUEUE_OPTS="--tries=3" \
       ./entrypoint.sh "$role" >/dev/null 2>&1
-  grep -q "php artisan" "$STUB_LOG"
-  assert_eq "el rol $role lanza artisan" "0" "$?"
+  grep -qx "$esperado" "$STUB_LOG"
+  assert_eq "el rol $role lanza: $esperado" "0" "$?"
 done
+grep -q "schedule:work" "$STUB_LOG"
+assert_eq "schedule ya no usa schedule:work (se quedaria en el release viejo)" "1" "$?"
 : > "$STUB_LOG"
 env PATH="$PWD/tests/stubs:$PATH" ./entrypoint.sh php -v >/dev/null 2>&1
 assert_eq "comando libre se ejecuta tal cual" "php -v" "$(cat "$STUB_LOG")"

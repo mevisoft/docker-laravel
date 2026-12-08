@@ -16,7 +16,61 @@ docker compose up -d
 ```
 
 Servicios: `init` (clona e instala, corre una vez), `app` (FrankenPHP en `APP_PORT`),
-`schedule` (`schedule:work`), `queue` (`queue:work`).
+`schedule` (`schedule:run` cada minuto), `queue` (`queue:work`).
+
+## Despliegues sin downtime
+
+Cada despliegue construye un **release nuevo** en `/app/releases/<id>` sin tocar
+el que está sirviendo, y solo al final cambia el symlink `/app/current` de forma
+atómica. No hay modo mantenimiento ni 503, así que la app puede recibir webhooks
+mientras se actualiza.
+
+```
+/app/releases/<id>/   código + vendor + public/build de cada despliegue (se conservan 3)
+/app/current          symlink al release activo (el docroot es /app/current/public)
+/app/storage          volumen compartido; cada release lo enlaza
+```
+
+Para desplegar código nuevo:
+
+```bash
+docker compose run --rm init            # construye el release y cambia current
+docker compose up -d --no-deps app      # solo si cambió la imagen o variables PHP_*/SERVER_*
+```
+
+- **No uses `docker compose up -d` para desplegar código:** si recrea `app`, este
+  espera a que termine el init. `run --rm init` no toca los contenedores en marcha.
+- **Migraciones compatibles hacia atrás** (expand/contract). Corren *antes* del
+  swap, con el release anterior todavía sirviendo, y los workers terminan sus
+  jobs con el código viejo. Renombrar o borrar una columna en un solo despliegue
+  rompe a la versión anterior durante ese tramo.
+- **Si el init falla**, el release a medias se borra y `current` no cambia: la
+  app sigue con la versión anterior.
+- **Rollback manual** a un release anterior (`ls /app/releases`):
+  ```bash
+  docker compose run --rm --no-deps app sh -c 'cd /app && ln -sfn releases/<id> current.tmp && mv -T current.tmp current && php current/artisan queue:restart'
+  ```
+- **Un cambio de imagen** (nueva versión de PHP, extensiones, Caddyfile) sí obliga
+  a recrear `app`: son unos segundos de corte. El código no.
+- PHP cachea rutas resueltas (`realpath_cache_ttl`, 120 s): tras el swap puede
+  servirse el release anterior unos instantes. No hay caída porque sigue intacto.
+- Cada release tiene rutas nuevas, así que OPcache crece con cada despliegue:
+  sube `PHP_OPCACHE_MEMORY`/`PHP_OPCACHE_MAX_FILES` o reinicia `app` de vez en cuando.
+- Disco: hasta 4 copias de `vendor`, `node_modules` y `.git`.
+
+### Migrar desde la versión anterior (sin releases)
+
+1. `docker compose run --rm init` con la imagen nueva: construye `releases/` mientras
+   los contenedores viejos siguen sirviendo `/app/public`.
+2. `docker compose up -d`: un único reinicio de `app`; prográmalo para un momento en
+   que puedas perder un instante de webhooks.
+3. Borra a mano lo que quedó suelto en la raíz de `/app` (código viejo y su `.git`),
+   salvo `releases`, `current` y `storage`, y elimina `storage/framework/down` si
+   existe de un despliegue viejo.
+4. Quita `SERVER_ROOT=/app/public` de tu `.env` si lo tenías: el nuevo es
+   `/app/current/public`.
+5. **No vuelvas a ejecutar `init` con la imagen vieja** sobre este layout: su
+   `git clean` en `/app` borraría `releases/` y `current`.
 
 Escalar workers: `docker compose up -d --scale queue=3`
 
@@ -28,7 +82,7 @@ Todas las variables están documentadas en `.env.example`. Las principales:
 |---|---|
 | `GIT_REPO` | `owner/repo` o URL completa. Obligatoria |
 | `GITHUB_PAT` | Repositorios privados, y también dependencias privadas de Composer y de GitHub Packages (npm/pnpm/yarn) |
-| `REDEPLOY_STRATEGY` | `update` actualiza `/app` con `git fetch` + `reset --hard` (borra lo eliminado del repo y conserva `vendor`, `node_modules` y `public/build`); `fresh` borra además todo lo ignorado y reinstala |
+| `REDEPLOY_STRATEGY` | `update` parte de una copia del release activo (conserva `vendor`, `node_modules` y `public/build`, así composer y npm son incrementales); `fresh` construye el release desde cero y reinstala todo |
 | `BUILD_ASSETS` | `true` compila los assets con el gestor que indique tu lockfile (pnpm, yarn o npm) |
 | `RUN_MIGRATIONS` | `true` corre `php artisan migrate --force` |
 | `APP_ENV` | `production` instala sin dev-dependencies y cachea config |
@@ -40,8 +94,6 @@ comillas, y Compose las retira antes de pasar la variable al contenedor.
 
 ### Producción: comportamiento a tener en cuenta
 
-- **Init fallido:** si el despliegue falla tras poner la app en mantenimiento, el
-  init la vuelve a levantar. `KEEP_DOWN_ON_FAIL=true` la deja en mantenimiento.
 - **`GITHUB_PAT` solo llega al servicio `init`**; `app`, `queue` y `schedule` lo
   reciben vacío.
 - **Límite de subida:** `PHP_POST_MAX_SIZE` fija también el `max_size` de Caddy
@@ -50,8 +102,6 @@ comillas, y Compose las retira antes de pasar la variable al contenedor.
 - **Apache:** `APACHE_MAX_REQUEST_WORKERS` (25) limita los procesos prefork;
   calcúlalo como RAM disponible / `PHP_MEMORY_LIMIT`.
 - **Queue:** `stop_grace_period` (120s) debe ser mayor que el `--timeout` de `QUEUE_OPTS`.
-- **OPcache** mantiene `validate_timestamps=1`: el init cambia el código sin
-  reiniciar `app`. No lo pongas a 0 sin reiniciar `app` tras cada despliegue.
 - **Node:** `--build-arg NODE_MAJOR=24` cambia la versión (22 por defecto).
 - **ffmpeg, ffprobe y node** vienen en la imagen (ffmpeg fijado por digest).
 - **yt-dlp:** `YTDLP_VERSION=2026.08.19` (o `latest`) en el `.env` lo instala el

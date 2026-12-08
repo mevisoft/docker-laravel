@@ -46,30 +46,50 @@ validate_env() {
 APP_DIR="${APP_DIR:-/app}"
 DATA_DIR="${DATA_DIR:-/data}"
 
-# Init corre como root: todo lo que crea (rsync, vendor, logs de migrate...) es
+# Layout: /app/releases/<id> (codigo de cada despliegue), /app/current (symlink
+# al release activo, se cambia de forma atomica) y /app/storage (volumen
+# compartido, cada release lo enlaza). El init construye un release nuevo sin
+# tocar el activo y solo al final cambia el symlink: no hay mantenimiento.
+CUR="$APP_DIR/current"
+
+# Init corre como root: todo lo que crea (release, vendor, logs de migrate...) es
 # root y el app (usuario app) no podria escribirlo. Se llama desde el trap EXIT
 # y no al final del init, para que un init fallido a medias tampoco deje
-# ficheros root en los volumenes.
-# El .env lo monta el host como :ro (lleva el PAT), asi que hay que saltarselo:
-# un chown -R sobre /app moriria con "Read-only file system".
+# ficheros root en los volumenes. chown -R no sigue symlinks: el storage del
+# release (enlace) no se recorre dos veces y los releases viejos no se tocan.
 fix_perms() {
-  find "$APP_DIR" -path "$APP_DIR/.env" -prune -o -print0 2>/dev/null | xargs -0 -r chown app:app
+  [ -n "${REL:-}" ] && [ -d "$REL" ] && chown -R app:app "$REL"
+  [ -d "$APP_DIR/storage" ] && chown -R app:app "$APP_DIR/storage"
   chown -R app:app "$DATA_DIR"
+  [ -L "$CUR" ] && chown -h app:app "$CUR"
+  return 0
 }
 
-# Salida del init: limpia FETCH_HEAD, arregla permisos y, si el despliegue
-# fallo despues de poner la app en mantenimiento, la vuelve a levantar (con el
-# codigo/vendor que haya quedado) en vez de dejar un 503 permanente.
-# KEEP_DOWN_ON_FAIL=true conserva el mantenimiento a proposito (p. ej. si una
-# migracion a medias hace inseguro servir trafico).
+# Salida del init: limpia FETCH_HEAD (apunta a la URL con el PAT) y, si el
+# despliegue fallo antes del swap, borra el release a medias. current no se ha
+# movido, asi que la app sigue sirviendo la version anterior sin interrupcion.
 on_init_exit() {
   local rc=$?
-  rm -f "$APP_DIR/.git/FETCH_HEAD"
-  if [ "$rc" -ne 0 ] && [ "${DOWNED:-0}" = "1" ] && [ "${KEEP_DOWN_ON_FAIL:-false}" != "true" ]; then
-    echo "==> init fallo (rc=$rc): levantando la app de nuevo" >&2
-    (cd "$APP_DIR" && php artisan up) || true
+  rm -f "$REL/.git/FETCH_HEAD"
+  if [ "$rc" -ne 0 ] && [ "${SWAPPED:-0}" != "1" ]; then
+    echo "==> init fallo (rc=$rc): descartando el release, current no cambia" >&2
+    cd / && rm -rf "$REL"
   fi
   fix_perms || true
+}
+
+# Deja los N releases mas recientes (por nombre, 3 por defecto) y nunca borra el activo.
+prune_releases() {
+  local keep="${1:-3}" n=0 d id cur_id
+  cur_id="$(basename "$(readlink -f "$CUR")")"
+  for d in $(printf '%s\n' "$APP_DIR"/releases/*/ | sort -r); do
+    [ -d "$d" ] || continue
+    n=$((n + 1))
+    id="$(basename "$d")"
+    [ "$n" -le "$keep" ] && continue
+    [ "$id" = "$cur_id" ] && continue
+    rm -rf "$d"
+  done
 }
 
 BIN_DIR="${BIN_DIR:-/opt/bin}"
@@ -122,69 +142,88 @@ install_tools() {
 do_init() {
   validate_env
 
-  # El .git lo deja chown como app y este init corre como root: git lo trata
-  # como propietario ajeno y se niega. Global (no -c) porque tambien lo usa
-  # composer, que ejecuta git en /app para detectar la version del proyecto.
-  git config --global --add safe.directory "$APP_DIR"
+  mkdir -p "$APP_DIR/releases" "$DATA_DIR"
+  # Un solo init a la vez: dos inits podrian podar o borrar el release del otro.
+  exec 9>"$APP_DIR/.deploy.lock"
+  flock -n 9 || { echo "ERROR: ya hay otro init en curso" >&2; return 1; }
 
-  local url branch clean
-  url="$(repo_url "$GIT_REPO" "${GITHUB_PAT:-}")"
-  branch="${GIT_BRANCH:-main}"
-  # fresh ademas borra lo ignorado (vendor, node_modules, public/build y con
-  # ellos public/build); update lo conserva. En ambos, .env (montado :ro)
-  # y storage (volumen) quedan fuera.
-  clean="-fd"
-  [ "${REDEPLOY_STRATEGY:-update}" = "fresh" ] && clean="-fdx"
-
-  # FETCH_HEAD apunta a la URL con el PAT, y APP_DIR es un volumen persistente.
+  # El pid evita colision si dos despliegues caen en el mismo segundo; el orden
+  # por nombre sigue siendo el cronologico.
+  REL="$APP_DIR/releases/$(date +%Y%m%d%H%M%S)-$$"
+  SWAPPED=0
+  # Despues del flock: si fuera antes, un segundo init con el mismo REL borraria
+  # el release del init en curso. FETCH_HEAD apunta a la URL con el PAT.
   trap on_init_exit EXIT
 
-  # Sin esto los workers siguen con el codigo viejo y los usuarios ven codigo
-  # nuevo con vendor viejo mientras dura el despliegue. || true: en el primer
-  # despliegue aun no hay app que poner en mantenimiento.
-  if [ -f "$APP_DIR/artisan" ]; then
-    (cd "$APP_DIR" && php artisan down --retry=60) && DOWNED=1 || true
-  fi
+  # El .git lo deja chown como app y este init corre como root: git lo trata
+  # como propietario ajeno y se niega. Global (no -c) porque tambien lo usa
+  # composer, que ejecuta git en el release para detectar la version.
+  git config --global safe.directory '*'
 
-  # /app es un volumen con .env y storage montados, asi que no se puede
-  # clonar en ella: se inicializa el repo en sitio y se trae solo el commit
-  # de la rama. reset --hard (no pull) para no tener merges ni conflictos, y
-  # borra lo que el repo elimino.
-  echo "==> sincronizando ${GIT_REPO} (${branch}) en ${APP_DIR}"
-  mkdir -p "$APP_DIR"
-  g() { git -C "$APP_DIR" "$@"; }
-  [ -d "$APP_DIR/.git" ] || g init -q
+  local url branch clean PREV="" cur_id="" d
+  url="$(repo_url "$GIT_REPO" "${GITHUB_PAT:-}")"
+  branch="${GIT_BRANCH:-main}"
+  clean="-fd"
+
+  # Restos de un init matado (SIGKILL no pasa por el trap): cualquier release
+  # mas nuevo que current, o todos si aun no hay current.
+  if [ -d "$CUR" ]; then
+    PREV="$(readlink -f "$CUR")"
+    cur_id="$(basename "$PREV")"
+  fi
+  for d in "$APP_DIR"/releases/*/; do
+    [ -d "$d" ] || continue
+    if [ -z "$cur_id" ] || [[ "$(basename "$d")" > "$cur_id" ]]; then rm -rf "$d"; fi
+  done
+
+  # update parte de una copia del release activo (vendor, node_modules y public/build
+  # incluidos: composer y npm son incrementales). fresh parte de cero.
+  mkdir -p "$REL"
+  if [ -n "$PREV" ] && [ "${REDEPLOY_STRATEGY:-update}" != "fresh" ]; then
+    cp -a "$PREV/." "$REL/"
+  fi
+  # Sin barra final: es un symlink al storage compartido y un rm -rf ".../storage/"
+  # borraria el volumen. Git no debe tocarlo; se vuelve a enlazar tras el reset.
+  rm -rf "$REL/storage"
+
+  # Se inicializa el repo en sitio y se trae solo el commit de la rama.
+  # reset --hard (no pull) para no tener merges ni conflictos, y borra lo que
+  # el repo elimino.
+  echo "==> sincronizando ${GIT_REPO} (${branch}) en ${REL}"
+  g() { git -C "$REL" "$@"; }
+  [ -d "$REL/.git" ] || g init -q
   g fetch --depth 1 "$url" "$branch"
   g reset -q --hard FETCH_HEAD
-  g clean -q $clean -e /.env -e /storage
+  g clean -q $clean -e /storage -e /.assets-hash
   echo "==> commit $(g rev-parse --short HEAD)"
 
-  # BUILD_ASSETS=auto compara la huella de las fuentes del build con la que se
-  # guardo tras el ultimo build EXITOSO. Asi un build fallido se reintenta.
-  # La marca vive en storage (volumen, fuera del clean) y no en public/build:
-  # Mix no escribe ahi, y un fichero suelto en public lo borraria git clean.
-  # Como fresh ya no se lleva la marca, fresh fuerza la recompilacion.
-  marker="$APP_DIR/storage/.assets-hash"
-  new_hash="$(assets_hash "$APP_DIR")"
+  rm -rf "$REL/storage"
+  ln -s "$APP_DIR/storage" "$REL/storage"
+
+  # BUILD_ASSETS=auto compara la huella de las fuentes con la del release activo
+  # (cada release guarda la suya en .assets-hash, que solo se escribe tras un
+  # build exitoso: un build fallido descarta el release y se reintenta). fresh
+  # fuerza la recompilacion.
+  marker="$REL/.assets-hash"
+  new_hash="$(assets_hash "$REL")"
   assets_changed=true
   if [ "${BUILD_ASSETS:-true}" = "auto" ] && [ "${REDEPLOY_STRATEGY:-update}" != "fresh" ] \
-     && [ "$(cat "$marker" 2>/dev/null)" = "$new_hash" ]; then
+     && [ -n "$PREV" ] && [ "$(cat "$PREV/.assets-hash" 2>/dev/null)" = "$new_hash" ]; then
     assets_changed=false
   fi
 
   mkdir -p "$APP_DIR"/storage/framework/{cache/data,sessions,views} \
            "$APP_DIR"/storage/logs "$APP_DIR"/storage/app/public \
-           "$APP_DIR"/bootstrap/cache "$DATA_DIR"
+           "$REL"/bootstrap/cache "$DATA_DIR"
 
   if [ "${DB_CONNECTION:-sqlite}" = "sqlite" ]; then
     touch "${DB_DATABASE:-$DATA_DIR/database.sqlite}"
   fi
 
-  cd "$APP_DIR"
+  cd "$REL"
 
-  # bootstrap/cache sobrevive al rsync (esta protegido) y trae config/rutas del
-  # despliegue anterior: composer arrancaria la app con ellas en package:discover,
-  # y fuera de production config.php viejo seguiria mandando sobre el .env.
+  # bootstrap/cache llega con config/rutas del release anterior (cp -a): composer
+  # arrancaria la app con ellas en package:discover.
   rm -f bootstrap/cache/*.php
 
   # Da el token a Composer para dependencias privadas de GitHub declaradas en
@@ -204,21 +243,19 @@ do_init() {
     composer install --no-interaction
   fi
 
-
   if [ "${BUILD_ASSETS:-true}" = "true" ] || { [ "${BUILD_ASSETS:-true}" = "auto" ] && [ "$assets_changed" = "true" ]; }; then
     echo "==> compilando assets"
     # Credenciales para paquetes privados de GitHub Packages (@scope/x con
     # registry npm.pkg.github.com). Sin esto el install muere con 401.
     #
-    # Va en $HOME/.npmrc (init corre como root, o sea /root) y NUNCA en
-    # /app/.npmrc: /app es un volumen y ahi el token persistiria, que es justo
-    # lo que el diseno prohibe. El contenedor init es efimero, asi que el
-    # fichero se va con el. npm, pnpm y yarn classic leen todos ~/.npmrc.
+    # Va en $HOME/.npmrc (init corre como root, o sea /root) y NUNCA en el
+    # release: /app es un volumen y ahi el token persistiria, que es justo
+    # lo que el diseno prohibe. Con ">" y no ">>": si el contenedor init se
+    # reutiliza no se acumulan lineas. npm, pnpm y yarn classic leen ~/.npmrc.
     if [ -n "${GITHUB_PAT:-}" ]; then
-      printf '//npm.pkg.github.com/:_authToken=%s\n' "$GITHUB_PAT" >> "${HOME:-/root}/.npmrc"
+      printf '//npm.pkg.github.com/:_authToken=%s\n' "$GITHUB_PAT" > "${HOME:-/root}/.npmrc"
       # yarn 2+ (berry) ignora ~/.npmrc: su equivalente es ~/.yarnrc.yml. Va en
-      # el HOME por el mismo motivo, nunca en el .yarnrc.yml del proyecto, que
-      # vive en el volumen.
+      # el HOME por el mismo motivo, nunca en el .yarnrc.yml del proyecto.
       printf 'npmRegistries:\n  "//npm.pkg.github.com":\n    npmAuthToken: "%s"\n' \
         "$GITHUB_PAT" > "${HOME:-/root}/.yarnrc.yml"
     fi
@@ -256,27 +293,40 @@ do_init() {
     printf '%s\n' "$new_hash" > "$marker"
   fi
 
-  [ -L public/storage ] || php artisan storage:link || true
+  # --force: el enlace copiado del release anterior apunta a una ruta absoluta
+  # que dejaria de existir al podarlo.
+  php artisan storage:link --force || true
 
+  # Todo lo que puede fallar va ANTES del swap: un fallo descarta este release
+  # y la app sigue con el activo. optimize no necesita BD, por eso va antes de
+  # migrate: asi no se migra la BD para un release que luego se descarta.
+  if [ "${APP_ENV:-production}" = "production" ]; then
+    echo "==> cacheando configuracion"
+    # optimize hace config:cache, route:cache, view:cache y ademas event:cache.
+    php artisan optimize
+  fi
+
+  # Las migraciones corren mientras el release anterior sigue sirviendo: deben
+  # ser compatibles hacia atras (expand/contract).
   if [ "${RUN_MIGRATIONS:-false}" = "true" ]; then
     echo "==> migraciones"
     php artisan migrate --force
   fi
 
-  if [ "${APP_ENV:-production}" = "production" ]; then
-    echo "==> cacheando configuracion"
-    # optimize hace config:cache, route:cache, view:cache y ademas event:cache,
-    # asi que llamar a los tres por separado era hacer menos en mas lineas.
-    php artisan optimize
-  fi
+  # Swap atomico: mv -T renombra el symlink sin pasar por un estado intermedio.
+  ln -sfn "releases/$(basename "$REL")" "$APP_DIR/current.tmp"
+  mv -T "$APP_DIR/current.tmp" "$CUR"
+  SWAPPED=1
+  echo "==> activo: $(basename "$REL")"
 
-  # Los workers son procesos largos: sin esto siguen con el codigo viejo.
-  # schedule:work no hace falta, lanza un schedule:run nuevo cada minuto.
+  # Los workers son procesos largos: sin esto siguen con el codigo viejo (al
+  # salir, Docker los relanza y el entrypoint vuelve a resolver current).
+  # schedule vuelve a entrar en current cada minuto.
   php artisan queue:restart || true
   if [ -f config/horizon.php ]; then
     php artisan horizon:terminate || true
   fi
-  php artisan up || true
+  prune_releases 3 || true
 
   echo "==> init completado"
 }
@@ -310,15 +360,22 @@ main() {
       exec frankenphp run --config /etc/frankenphp/Caddyfile
       ;;
     schedule)
-      cd "$APP_DIR"
-      exec php artisan schedule:work
+      # schedule:work no sirve con releases: lanza schedule:run desde el
+      # base_path del release que arranco, que se queda viejo (y se poda). Aqui
+      # cada minuto entra en current, y el ultimo schedule:run en segundo plano
+      # se espera antes de salir.
+      while :; do
+        (cd "$CUR" && exec php artisan schedule:run) &
+        sleep $((60 - 10#$(date +%S))) || break
+      done
+      wait
       ;;
     horizon)
-      cd "$APP_DIR"
+      cd "$CUR"
       exec php artisan horizon
       ;;
     queue)
-      cd "$APP_DIR"
+      cd "$CUR"
       exec php artisan queue:work ${QUEUE_OPTS:---tries=3 --timeout=90}
       ;;
     *)

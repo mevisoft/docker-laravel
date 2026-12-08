@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# mv -T es de GNU; en macOS (BSD) el equivalente es -h.
+args=()
+for a in "$@"; do
+  if [ "$a" = "-T" ] && [ "$(uname)" = "Darwin" ]; then a="-h"; fi
+  args+=("$a")
+done
+exec /bin/mv "${args[@]}"
